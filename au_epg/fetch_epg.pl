@@ -3,8 +3,6 @@
 
 use strict;
 use warnings;
-use DateTime;
-use URI::Escape;
 use Time::HiRes qw(usleep);
 
 
@@ -16,6 +14,10 @@ sub fetch_authenticate
         "activation_code" => "wwdwnkxev2",
     ];
     my $res = $ua->post( $url, Content => $form);
+    if (!$res->is_success)
+    {
+        die("FATAL: Unable to authenticate with Fetch TV (".$res->status_line.")\n");
+    }
     return $ua;
 }
 
@@ -23,16 +25,20 @@ sub fetch_channels
 {
     my ($debuglevel, $ua) = @_;
     my $url = 'https://www.fetchtv.com.au/v4/epg/channels';
-    my $res = geturl($debuglevel, $ua,$url,1);
-    my $channels = $res->content;
-	my $tmpdata;
+    my $res = geturl($debuglevel, $ua, $url, 3);
+    if (!$res->is_success)
+    {
+        die("FATAL: Unable to fetch Fetch TV channels from $url (".$res->status_line.")\n");
+    }
+    my $channels = $res->decoded_content( charset => 'none' );
+    my $tmpdata;
     my @channeldata;
     my $channelcount = 0;
-	eval
-	{
-		$tmpdata = JSON->new->relaxed(1)->allow_nonref(1)->decode($channels);
-		1;
-	};    
+    eval
+    {
+        $tmpdata = JSON->new->utf8(1)->relaxed(1)->allow_nonref(1)->decode($channels);
+        1;
+    } or die("FATAL: Failed to decode Fetch TV channels JSON: $@\n");
     my @channelids = @{$tmpdata->{channel_ids}};
     my @regionlist;
     my $region_count = 0;
@@ -48,7 +54,7 @@ sub fetch_channels
     foreach my $channel_id (@channelids) 
     {
         my $founddvb = 0;
-        foreach my $source ($tmpdata->{channels}{$channel_id}->{sources}->[0])
+        foreach my $source (@{$tmpdata->{channels}{$channel_id}->{sources}})
         {
             if ($source->{type} eq "dvb")
             {               
@@ -208,10 +214,15 @@ sub fetch_programlist
     my $epg_all_list = fetch_region_epgids($all_channels, $inputregions);
     print Dumper $epg_all_list if ($debuglevel >= 2);
     my @epg_list = uniq(@$epg_all_list);
-    my $dt = DateTime->now();
-    my $epoch_time_now = $dt->epoch;
+    my $epoch_time_now = time();
+    my $json = JSON->new->utf8(1)->relaxed(1)->allow_nonref(1);
+    my %epgid_to_lcn;
+    foreach my $channel (@$all_channels)
+    {
+        $epgid_to_lcn{$channel->{epg_id}} = $channel->{lcn} if (!exists $epgid_to_lcn{$channel->{epg_id}});
+    }
     my $program_fields;
-    my $guidedata;
+    my $guidedata = {};
     my %channelprogramcounter;
     my $max_epgids = 50;
     my $totalprogramcount = 0;
@@ -220,37 +231,54 @@ sub fetch_programlist
                     '40' => 'PG',
                     '60' => 'M',
                     '65' => 'MA 15+',
-                    );    
-    for (my $epg_count = 0; $epg_count < scalar(@epg_list); $epg_count=$epg_count+$max_epgids)
-    {        
+                    '70' => 'R 18+',
+                    );
+    for (my $epg_count = 0; $epg_count < scalar(@epg_list); $epg_count = $epg_count + $max_epgids)
+    {
         my $epg_list_start = $epg_count;
-        my $epg_list_end = $epg_count+$max_epgids-1;
-        if ( $epg_list_end > scalar(@epg_list))
+        my $epg_list_end = $epg_count + $max_epgids - 1;
+        if ( $epg_list_end > $#epg_list )
         {
-            $epg_list_end = scalar(@epg_list)-1;
+            $epg_list_end = $#epg_list;
         }
         my @epg_ids = @epg_list[$epg_list_start..$epg_list_end];
-        my $epg_ids = join(',', @epg_ids);
-        $epg_ids =~ s/,/%2C/g;        
+        my $epg_ids = join('%2C', @epg_ids);
         my $blocknum = int($epoch_time_now/86400);
         my $block = "24-".$blocknum;
         my $url = "https://www.fetchtv.com.au/v2/epg/programslist?channel_ids=".$epg_ids."&block=".$block."&count=".$numdays."&extended=1";
-        my $res = geturl($debuglevel, $ua,$url,1);
-        my $data = $res->content;
+        my $res = geturl($debuglevel, $ua, $url, 3);
+        if (!$res->is_success)
+        {
+            die("FATAL: Unable to fetch Fetch TV program list from $url (".$res->status_line.")\n");
+        }
+        my $data = $res->decoded_content( charset => 'none' );
         my $tmpdata;
         eval
         {
-            $tmpdata = JSON->new->relaxed(1)->allow_nonref(1)->decode($data);
+            $tmpdata = $json->decode($data);
             1;
-        };
+        } or die("FATAL: Failed to decode Fetch TV program list JSON: $@\n");
         print Dumper $tmpdata if ($debuglevel >= 3);
+        $program_fields = {};
         for( my $fieldcount = 0; $fieldcount < @{$tmpdata->{__meta__}->{program_fields}}; $fieldcount++ )
         {
             $program_fields->{$tmpdata->{__meta__}->{program_fields}[$fieldcount]} = $fieldcount;
         }
+        my $f_title       = $program_fields->{title};
+        my $f_start       = $program_fields->{start};
+        my $f_end         = $program_fields->{end};
+        my $f_synopsis_id = $program_fields->{synopsis_id};
+        my $f_genre       = $program_fields->{genre};
+        my $f_episode_no  = $program_fields->{episode_no};
+        my $f_series_no   = $program_fields->{series_no};
+        my $f_series_link = $program_fields->{series_link};
+        my $f_rating      = $program_fields->{rating};
+        my $f_program_id  = $program_fields->{program_id};
+        my $synopses      = $tmpdata->{synopses} // {};
+
         foreach my $channel_number (keys %{$tmpdata->{channels}} )
         {
-            my $channeldata = $tmpdata->{channels}{$channel_number};
+            my $lcn = $epgid_to_lcn{$channel_number} // 0;
             if (!defined($channelprogramcounter{$channel_number}))
             {
                 $channelprogramcounter{$channel_number} = 0;
@@ -259,66 +287,83 @@ sub fetch_programlist
 
             foreach my $programdata (@{$tmpdata->{channels}{$channel_number}})
             {
-                $guidedata->{$channel_number}->[$programcount]->{title} = $programdata->[$program_fields->{title}];
-                $guidedata->{$channel_number}->[$programcount]->{epg_id} = $channel_number;
-                $guidedata->{$channel_number}->[$programcount]->{lcn} = fetch_epgid_to_lcn($all_channels, $channel_number);
-                $guidedata->{$channel_number}->[$programcount]->{start_seconds} = $programdata->[$program_fields->{start}] / 1000;
-                $guidedata->{$channel_number}->[$programcount]->{stop_seconds} = $programdata->[$program_fields->{end}] / 1000;
-                if ( (defined($tmpdata->{synopses}->{$programdata->[$program_fields->{synopsis_id}]}) ) and (defined($tmpdata->{synopses}->{$programdata->[$program_fields->{synopsis_id}]}  ) ))
+                my $start_sec = $programdata->[$f_start] / 1000;
+                my $stop_sec  = $programdata->[$f_end]   / 1000;
+                my ($s_sec, $s_min, $s_hr, $s_mday, $s_mon, $s_yr) = gmtime($start_sec);
+                $s_yr += 1900; $s_mon += 1;
+                my ($e_sec, $e_min, $e_hr, $e_mday, $e_mon, $e_yr) = gmtime($stop_sec);
+                $e_yr += 1900; $e_mon += 1;
+
+                my $entry = {
+                    title         => $programdata->[$f_title],
+                    epg_id        => $channel_number,
+                    lcn           => $lcn,
+                    start_seconds => $start_sec,
+                    stop_seconds  => $stop_sec,
+                    start         => sprintf("%04d%02d%02d%02d%02d%02d +0000", $s_yr, $s_mon, $s_mday, $s_hr, $s_min, $s_sec),
+                    stop          => sprintf("%04d%02d%02d%02d%02d%02d +0000", $e_yr, $e_mon, $e_mday, $e_hr, $e_min, $e_sec),
+                    icon          => "https://www.fetchtv.com.au/v2/epg/program/".$programdata->[$f_program_id]."/image",
+                };
+
+                my $synopsis_id = $programdata->[$f_synopsis_id];
+                if (defined($synopsis_id) && defined($synopses->{$synopsis_id}) && $synopses->{$synopsis_id} ne "")
                 {
-                    if ($tmpdata->{synopses}->{$programdata->[$program_fields->{synopsis_id}]}  ne "" )
-                    {
-                        $guidedata->{$channel_number}->[$programcount]->{desc} = $tmpdata->{synopses}->{$programdata->[$program_fields->{synopsis_id}]};
-                    }
+                    $entry->{desc} = $synopses->{$synopsis_id};
                 }
-                $guidedata->{$channel_number}->[$programcount]->{category} = $programdata->[$program_fields->{genre}] if (defined($programdata->[$program_fields->{genre}]) and ($programdata->[$program_fields->{genre}] ne ""));
-                my $startdt = DateTime->from_epoch( epoch => $guidedata->{$channel_number}->[$programcount]->{start_seconds}, time_zone => 'UTC' );
-                my $stopdt = DateTime->from_epoch( epoch => $guidedata->{$channel_number}->[$programcount]->{stop_seconds}, time_zone => 'UTC' );
-                $guidedata->{$channel_number}->[$programcount]->{start} = $startdt->ymd('').$startdt->hms('')." +0000";
-                $guidedata->{$channel_number}->[$programcount]->{stop} = $stopdt->ymd('').$stopdt->hms('')." +0000";
-                if (defined($programdata->[$program_fields->{episode_no}]) and ($programdata->[$program_fields->{episode_no}] ne "") )
+                my $genre = $programdata->[$f_genre];
+                $entry->{category} = $genre if (defined($genre) && $genre ne "");
+
+                my $ep_no  = $programdata->[$f_episode_no]  // "";
+                my $s_no   = $programdata->[$f_series_no]   // "";
+                my $s_link = $programdata->[$f_series_link] // "";
+                my $ymd_dash = sprintf("%04d-%02d-%02d", $s_yr, $s_mon, $s_mday);
+
+                if ($ep_no ne "")
                 {
-                    $guidedata->{$channel_number}->[$programcount]->{episode} = $programdata->[$program_fields->{episode_no}];
-                     $guidedata->{$channel_number}->[$programcount]->{originalairdate} = $startdt->ymd('-'); 
+                    $entry->{episode} = $ep_no;
+                    $entry->{originalairdate} = $ymd_dash;
                 }
-                if (defined($programdata->[$program_fields->{series_no}]) and ($programdata->[$program_fields->{series_no}] ne "") )
+                if ($s_no ne "")
                 {
-                    $guidedata->{$channel_number}->[$programcount]->{season} = $programdata->[$program_fields->{series_no}];
+                    $entry->{season} = $s_no;
                 }
                 # A series is NOT defined, but an episode number is defined, give it a season number
-                if (($programdata->[$program_fields->{series_no}] eq "") and ($programdata->[$program_fields->{episode_no}] ne ""))
+                if ($s_no eq "" and $ep_no ne "")
                 {
-                    $guidedata->{$channel_number}->[$programcount]->{season} = $startdt->year();
-                      $guidedata->{$channel_number}->[$programcount]->{originalairdate} = $startdt->ymd('-');
+                    $entry->{season} = $s_yr;
+                    $entry->{originalairdate} = $ymd_dash;
                 }
                 # A series is defined, but an episode number is NOT defined
-                elsif (($programdata->[$program_fields->{series_no}] ne "") and ($programdata->[$program_fields->{episode_no}] eq ""))
+                elsif ($s_no ne "" and $ep_no eq "")
                 {
-                    $guidedata->{$channel_number}->[$programcount]->{episode} = sprintf("%0.2d%0.2d",$startdt->month(),$startdt->day());
-                      $guidedata->{$channel_number}->[$programcount]->{originalairdate} = $startdt->ymd('-');
+                    $entry->{episode} = sprintf("%02d%02d", $s_mon, $s_mday);
+                    $entry->{originalairdate} = $ymd_dash;
                 }
                 # there is no series or episode info, but it is identified as a series by a series crid. Therefore give it info so Plex doesn't mark the show as a movie
-                elsif (($programdata->[$program_fields->{series_no}] eq "") and ($programdata->[$program_fields->{episode_no}] eq "") and ($programdata->[$program_fields->{series_link}] ne ""))
+                elsif ($s_no eq "" and $ep_no eq "" and $s_link ne "")
                 {
-                    $guidedata->{$channel_number}->[$programcount]->{season} = $startdt->year();
-                     $guidedata->{$channel_number}->[$programcount]->{originalairdate} = $startdt->ymd('-'); 
-                    $guidedata->{$channel_number}->[$programcount]->{episode} = sprintf("%0.2d%0.2d",$startdt->month(),$startdt->day());
+                    $entry->{season} = $s_yr;
+                    $entry->{originalairdate} = $ymd_dash;
+                    $entry->{episode} = sprintf("%02d%02d", $s_mon, $s_mday);
                 }
-                if ((defined($programdata->[$program_fields->{rating}])) and (($programdata->[$program_fields->{rating}]) ne "") and ($programdata->[$program_fields->{rating}] ne 0))
+
+                my $rating = $programdata->[$f_rating];
+                if (defined($rating) && $rating ne "" && $rating ne 0)
                 {
-                    if (defined($fetch_rating_scale{$programdata->[$program_fields->{rating}]}))
+                    if (defined($fetch_rating_scale{$rating}))
                     {
-                        $guidedata->{$channel_number}->[$programcount]->{rating} = $fetch_rating_scale{$programdata->[$program_fields->{rating}]};
+                        $entry->{rating} = $fetch_rating_scale{$rating};
                     }
                     else
                     {
-                        warn("Rating $programdata->[$program_fields->{rating}] not defined for $programdata->[$program_fields->{title}]\n");
+                        warn("Rating $rating not defined for $programdata->[$f_title]\n");
                     }
-                }        
-                $guidedata->{$channel_number}->[$programcount]->{icon} = "https://www.fetchtv.com.au/v2/epg/program/".$programdata->[$program_fields->{program_id}]."/image";
+                }
+
+                $guidedata->{$channel_number}->[$programcount] = $entry;
                 $programcount++;
                 $totalprogramcount++;
-                $channelprogramcounter{$channel_number}++
+                $channelprogramcounter{$channel_number}++;
             }
             warn "(fetch_programlist) Got $programcount programs for $channel_number (total $totalprogramcount)\n" if ($debuglevel >= 2);
         }
