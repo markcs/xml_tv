@@ -273,7 +273,7 @@ sub fetch_programlist
         my $f_series_no   = $program_fields->{series_no};
         my $f_series_link = $program_fields->{series_link};
         my $f_rating      = $program_fields->{rating};
-        my $f_program_id  = $program_fields->{program_id};
+        my $f_hashed_pid  = $program_fields->{hashed_program_id};
         my $synopses      = $tmpdata->{synopses} // {};
 
         foreach my $channel_number (keys %{$tmpdata->{channels}} )
@@ -302,8 +302,12 @@ sub fetch_programlist
                     stop_seconds  => $stop_sec,
                     start         => sprintf("%04d%02d%02d%02d%02d%02d +0000", $s_yr, $s_mon, $s_mday, $s_hr, $s_min, $s_sec),
                     stop          => sprintf("%04d%02d%02d%02d%02d%02d +0000", $e_yr, $e_mon, $e_mday, $e_hr, $e_min, $e_sec),
-                    icon          => "https://www.fetchtv.com.au/v2/epg/program/".$programdata->[$f_program_id]."/image",
                 };
+
+                if (defined($f_hashed_pid) && defined($programdata->[$f_hashed_pid]) && $programdata->[$f_hashed_pid] ne "")
+                {
+                    $entry->{icon} = "https://www.fetchtv.com.au/v2/epg/program/".$programdata->[$f_hashed_pid]."/image";
+                }
 
                 my $synopsis_id = $programdata->[$f_synopsis_id];
                 if (defined($synopsis_id) && defined($synopses->{$synopsis_id}) && $synopses->{$synopsis_id} ne "")
