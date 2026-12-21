@@ -4,7 +4,7 @@
 use strict;
 use warnings;
 use DateTime;
-use Gzip::Faster;
+use Time::Local qw(timegm);
 
 sub ABC_Get_Regions
 {
@@ -19,21 +19,25 @@ sub ABC_Get_Regions
 		'SA' => {'full_state_name' => 'South Australia', 'timezone' => 'Australia/Adelaide'},
 		'NT' => {'full_state_name' => 'Northern Territory', 'timezone' => 'Australia/Darwin'},
 		'WA' => {'full_state_name' => 'Western Australia', 'timezone' => 'Australia/Perth'},
-		'ACT' => {'full_state_name' => 'Canberra', 'timezone' => 'Australia/Canberra'},
+		'ACT' => {'full_state_name' => 'Canberra', 'timezone' => 'Australia/Sydney'},
 		'VIC' => {'full_state_name' => 'Victoria', 'timezone' => 'Australia/Melbourne'},
 	);
 
-	my $url = "https://www.abc.net.au/tv/gateway/release/js/core.min.js";
-	my $res = geturl($debuglevel, $ua,$url,3);
+	my $url = "https://www.abc.net.au/tv/epg/scripts/settings.js";
+	my $res = geturl($debuglevel, $ua, $url, 3);
 	die("Unable to connect to ABC (buildregions).\n") if (!$res->is_success);
-	my $data = $res->content;
-	$data =~ s/\R//g;
-	$data =~ s/.*constant\(\"tvSettings\",(.*)\),angular.module\(\"tvGuideApp\"\).*/$1/;	
-	$data =~ s/,is_state:\!.}/}/g;
-	$data =~ s/\W(\w)\W/\"$1\"/g;
-	
-	$data =~ s/([^\s\"A-Za-z0-9\!])([A-Za-z0-9_\!]+)([^\s\"A-Za-z0-9\!])/$1\"$2\"$3/g;
-	my $abc_region_json = JSON->new->relaxed(1)->allow_nonref(1)->decode($data);
+	my $data = $res->decoded_content;
+	my @abc_regions = ();
+	if ($data =~ /regions\s*:\s*\[(.*?)\]/s)
+	{
+		my $regions_block = $1;
+		while ($regions_block =~ /\{[^}]*['"]?\bid['"]?\s*:\s*['"]([^'"]+)['"][^}]*\}/g)
+		{
+			push(@abc_regions, { id => $1 });
+		}
+	}
+	die("Unable to parse ABC regions from $url (buildregions).\n") if (!@abc_regions);
+	my $abc_region_json = { regions => \@abc_regions };
 
 	foreach my $fetch_region_data (@$region)
 	{	
@@ -52,7 +56,7 @@ sub ABC_Get_Regions
 					my $counter = 0;
 					foreach my $tmpregion (@return_regions)
 					{
-						if ( (defined($return_regions[$counter]->{id})) and ($return_regions[$counter]->{id} eq $fetchtv_region))
+						if ( (defined($return_regions[$counter]->{id})) and ($return_regions[$counter]->{id} eq $abc_region_data->{id}))
 						{
 							push(@{$return_regions[$counter]->{region_number}}, $fetchtv_region);
 							$regiondefined = 1;
@@ -100,105 +104,100 @@ sub ABC_Get_Regions
 sub ABC_Get_EPG
 {
 	my ($debuglevel, $ua, $regiondata, $numdays) = @_;
-	my @guidedata;
-	my $guidedata;
+	my $guidedata = {};
+	my $json = JSON->new->utf8(1)->relaxed(1)->allow_nonref(1);
+	my %tz_day_offset;
+
 	foreach my $regioninfo (@$regiondata)
 	{
-		my $dt = DateTime->today; #->add(days => 1 );	
-		$dt->set_time_zone('Australia/Sydney');
 		my $region = $regioninfo->{id};
 		my $abc_region_tz = $regioninfo->{timezone};
+		my $dt = DateTime->today( time_zone => $abc_region_tz );
 		my @epg;
 		my $programcount = 0;
 		for (my $day = 0; $day <= $numdays; $day++)
 		{
 			my $date = $dt->ymd;
 			my $url = "https://cdn.iview.abc.net.au/epg/processed/".$region."_".$date.".json";
-			my $res = geturl($debuglevel, $ua,$url,3);
-			my $data = $res->content;
+			my $res = geturl($debuglevel, $ua, $url, 3);
 			if (!$res->is_success)
 			{
-				die("\n(getepg) FATAL: Unable to connect to ABC for $url (".$res->{code}.")\n");
+				die("\n(getepg) FATAL: Unable to connect to ABC for $url (".$res->code.")\n");
 			}
-			my $content_encoding = $res->header ('Content-Encoding') || 'NotSet';
-			if ($content_encoding eq 'gzip')
-			{
-				$data = gunzip ($res->content);
-			}		
+			my $data = $res->decoded_content( charset => 'none' );
 			my $tmpdata;
 			eval
 			{
-				$tmpdata = JSON->new->relaxed(1)->allow_nonref(1)->decode($data);
+				$tmpdata = $json->decode($data);
 				1;
+			} or do {
+				warn("\n(getepg) WARNING: Failed to decode ABC JSON for $url: $@\n");
 			};
-			push(@epg,$tmpdata);
+			push(@epg, $tmpdata) if (defined($tmpdata) && ref($tmpdata) eq 'HASH' && defined($tmpdata->{schedule}));
 			$dt->add( days => 1 );
 		}
-		for (my $epgdays = 0; $epgdays < @epg; $epgdays++)
+		foreach my $epgday (@epg)
 		{
-			my $Tformat = DateTime::Format::Strptime->new( pattern => '%Y-%m-%dT%H:%M:%S', time_zone => $abc_region_tz);
-
-			for (my $schedule = 0; $schedule < scalar(@{$epg[$epgdays]->{schedule}}); $schedule++)
+			foreach my $sched (@{$epgday->{schedule}})
 			{
-				for (my $listing = 0; $listing < scalar(@{$epg[$epgdays]->{schedule}->[$schedule]->{listing}}); $listing++)
+				next if (!defined($sched->{listing}) || ref($sched->{listing}) ne 'ARRAY');
+				foreach my $tmplisting (@{$sched->{listing}})
 				{
-					my $tmplisting = $epg[$epgdays]->{schedule}->[$schedule]->{listing}->[$listing];
-					$guidedata->{$region}->[$programcount]->{channelname} = $epg[$epgdays]->{schedule}->[$schedule]->{channel};
-					$guidedata->{$region}->[$programcount]->{desc} = $tmplisting->{description};
-					$guidedata->{$region}->[$programcount]->{title} = $tmplisting->{title};
-					$guidedata->{$region}->[$programcount]->{repeat} = $tmplisting->{repeat};				
-					my $end_seconds=0; my $start_seconds=0;
-					eval
+					my $start_seconds = 0;
+					my $st = $tmplisting->{start_time};
+					if (defined($st) && $st =~ /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/)
 					{
-						$start_seconds = $Tformat->parse_datetime( $tmplisting->{start_time} )->epoch;					
-						1;
-					};
-					eval
-					{
-						$end_seconds = $Tformat->parse_datetime( $tmplisting->{end_time} )->epoch;					
-						1;
-					};
-					my $startdt = DateTime->from_epoch( epoch => $start_seconds, time_zone => 'UTC' );
-					my $enddt = DateTime->from_epoch( epoch => $end_seconds, time_zone => 'UTC' );				
-					$guidedata->{$region}->[$programcount]->{start_seconds} = $start_seconds;				
-					$guidedata->{$region}->[$programcount]->{stop_seconds} = $end_seconds;
-					$guidedata->{$region}->[$programcount]->{start} = $startdt->ymd('').$startdt->hms('')." +0000";
-					$guidedata->{$region}->[$programcount]->{stop} = $enddt->ymd('').$enddt->hms('')." +0000";
-					$guidedata->{$region}->[$programcount]->{subtitle} = $tmplisting->{episode_title} if defined ($tmplisting->{episode_title});
-					$guidedata->{$region}->[$programcount]->{show_type} = $tmplisting->{show_type};
-
-					if (defined($tmplisting->{rating}))
-					{
-						$guidedata->{$region}->[$programcount]->{rating} = $tmplisting->{rating};
+						my ($y, $m, $d, $H, $M, $S) = ($1, $2, $3, $4, $5, $6);
+						my $day_key = "$abc_region_tz|$y-$m-$d";
+						if (!exists $tz_day_offset{$day_key})
+						{
+							my $o_start = DateTime->new(year => $y, month => $m, day => $d, hour => 0, minute => 0, second => 0, time_zone => $abc_region_tz)->offset;
+							my $o_end   = DateTime->new(year => $y, month => $m, day => $d, hour => 23, minute => 59, second => 59, time_zone => $abc_region_tz)->offset;
+							$tz_day_offset{$day_key} = ($o_start == $o_end) ? $o_start : undef;
+						}
+						if (defined($tz_day_offset{$day_key}))
+						{
+							$start_seconds = timegm($S, $M, $H, $d, $m - 1, $y - 1900) - $tz_day_offset{$day_key};
+						}
+						else
+						{
+							eval {
+								$start_seconds = DateTime->new(year => $y, month => $m, day => $d, hour => $H, minute => $M, second => $S, time_zone => $abc_region_tz)->epoch;
+								1;
+							};
+						}
 					}
+
+					my $entry = {
+						title         => $tmplisting->{title},
+						repeat        => $tmplisting->{repeat},
+						start_seconds => $start_seconds,
+						show_type     => $tmplisting->{show_type},
+					};
+					$entry->{subtitle} = $tmplisting->{episode_title} if defined($tmplisting->{episode_title});
+					$entry->{rating}   = $tmplisting->{rating}        if defined($tmplisting->{rating});
 
 					if (defined($tmplisting->{series_num}))
 					{
-						$guidedata->{$region}->[$programcount]->{season} = $tmplisting->{series_num};
+						$entry->{season} = $tmplisting->{series_num};
 					}
 					elsif (defined($tmplisting->{series}))
 					{
-						$guidedata->{$region}->[$programcount]->{season} = $tmplisting->{series_num};
+						$entry->{season} = $tmplisting->{series};
 					}
 					if (defined($tmplisting->{episode_num}))
 					{
-						$guidedata->{$region}->[$programcount]->{episode} = $tmplisting->{episode_num};
+						$entry->{episode} = $tmplisting->{episode_num};
 					}
 					elsif (defined($tmplisting->{episode}))
 					{
-						$guidedata->{$region}->[$programcount]->{episode} = $tmplisting->{episode_num};
+						$entry->{episode} = $tmplisting->{episode};
 					}
-						
-					if (defined($tmplisting->{genres}))
-					{
-						foreach my $tmpcat (@{$tmplisting->{genres}})
-						{
-							push(@{$guidedata->{$region}->[$programcount]->{category}}, $tmpcat);
-						}
-					}
+
+					$guidedata->{$region}->[$programcount] = $entry;
 					$programcount++;
 				}
-			}	
+			}
 		}
 	}
 
